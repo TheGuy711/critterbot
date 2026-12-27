@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS anglers (
     reel_casts  INTEGER NOT NULL,
     double_hook INTEGER NOT NULL,
     next_cast   INTEGER NOT NULL, -- Unix milliseconds
+    extra       TEXT NOT NULL DEFAULT '{}', -- JSON, see Extra in angler.go
     PRIMARY KEY (guild_id, user_id)
 );
 

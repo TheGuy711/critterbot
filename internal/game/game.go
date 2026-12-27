@@ -1,6 +1,6 @@
-// Package game holds the rules: finding creatures, catching them and looking
-// at what you've caught. It knows nothing about Discord beyond opaque guild
-// (server) and user IDs. Each server is its own world.
+// Package game holds the rules: casting for fish, selling them and spending
+// the coins. It knows nothing about Discord beyond opaque guild (server) and
+// user IDs. Each server is its own world.
 package game
 
 import (
@@ -10,17 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite" // also registers the "sqlite" database driver
 	sqlite3 "modernc.org/sqlite/lib"
-)
-
-const (
-	ExploreCooldown = 30 * time.Second
-	EncounterLength = 2 * time.Minute
-	MaxAttempts     = 3 // per player, per encounter
-	maxWildLevel    = 5
 )
 
 //go:embed schema.sql
@@ -44,8 +39,8 @@ func Open(path string) (*Game, error) {
 	if err != nil {
 		return nil, err
 	}
-	// One connection means one transaction at a time, so two players pressing
-	// Catch together can't both get the creature.
+	// One connection means one transaction at a time, so pressing a button
+	// twice quickly can't spend the same coins or sell the same fish twice.
 	db.SetMaxOpenConns(1)
 	// In exclusive mode the lock taken here is kept after the commit.
 	if _, err := db.Exec("BEGIN EXCLUSIVE; COMMIT"); err != nil {
@@ -65,197 +60,326 @@ func Open(path string) (*Game, error) {
 
 func (g *Game) Close() error { return g.db.Close() }
 
-// CooldownError says how long until the player can explore again.
+// Angler is a player's gear and money.
+type Angler struct {
+	Coins      int
+	Rod        int // index into Rods
+	BaitCasts  int // casts of Lucky Bait left
+	ReelCasts  int // casts of Quick Reel left
+	DoubleHook bool
+	nextCast   time.Time
+}
+
+// Luck is the player's current luck, bait included.
+func (a Angler) Luck() float64 {
+	luck := Rods[a.Rod].Luck
+	if a.BaitCasts > 0 {
+		luck *= BaitLuck
+	}
+	return luck
+}
+
+// inTx runs fn in a transaction with the player's row loaded, then saves the
+// row. If fn returns an error, nothing changes.
+func (g *Game) inTx(ctx context.Context, guildID, userID string, fn func(*sql.Tx, *Angler) error) error {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	a, err := loadAngler(ctx, tx, guildID, userID)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx, &a); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO anglers (guild_id, user_id, coins, rod, bait_casts, reel_casts, double_hook, next_cast)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (guild_id, user_id) DO UPDATE SET
+			coins = excluded.coins, rod = excluded.rod, bait_casts = excluded.bait_casts,
+			reel_casts = excluded.reel_casts, double_hook = excluded.double_hook, next_cast = excluded.next_cast`,
+		guildID, userID, a.Coins, a.Rod, a.BaitCasts, a.ReelCasts, a.DoubleHook, a.nextCast.UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func loadAngler(ctx context.Context, q queryer, guildID, userID string) (Angler, error) {
+	var a Angler
+	var next int64
+	err := q.QueryRowContext(ctx, `
+		SELECT coins, rod, bait_casts, reel_casts, double_hook, next_cast
+		FROM anglers WHERE guild_id = ? AND user_id = ?`, guildID, userID).
+		Scan(&a.Coins, &a.Rod, &a.BaitCasts, &a.ReelCasts, &a.DoubleHook, &next)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Angler{}, err
+	}
+	if a.Rod < 0 || a.Rod >= len(Rods) {
+		return Angler{}, fmt.Errorf("unknown rod %d in the save file", a.Rod)
+	}
+	a.nextCast = time.UnixMilli(next)
+	return a, nil
+}
+
+// Angler returns a player's gear and money. New players have a Twig Rod and
+// no coins.
+func (g *Game) Angler(ctx context.Context, guildID, userID string) (Angler, error) {
+	return loadAngler(ctx, g.db, guildID, userID)
+}
+
+// CooldownError says how long until the player can cast again.
 type CooldownError struct{ Remaining time.Duration }
 
 func (e *CooldownError) Error() string {
-	return fmt.Sprintf("can't explore for another %s", e.Remaining)
+	return fmt.Sprintf("can't cast for another %s", e.Remaining)
 }
 
-// Encounter is a wild creature that anyone in the server can try to catch.
-type Encounter struct {
-	ID        int64
-	Species   Species
-	Level     int
-	ExpiresAt time.Time
+// Fish is one fish a player caught.
+type Fish struct {
+	Species Species
+	Grams   int
+	Value   int
 }
 
-// Explore finds a wild creature, or returns a *CooldownError.
-func (g *Game) Explore(ctx context.Context, guildID, userID string) (Encounter, error) {
-	tx, err := g.db.BeginTx(ctx, nil)
+// CastResult is what came of one cast.
+type CastResult struct {
+	Fish       []Fish // empty if it got away; two with a lucky Double Hook
+	NewSpecies bool   // the player's first of this species
+	NewRecord  bool   // heavier than any of this species they caught before
+	Angler     Angler // after the cast
+}
+
+// Cast casts the player's rod, or returns a *CooldownError.
+func (g *Game) Cast(ctx context.Context, guildID, userID string) (CastResult, error) {
+	var r CastResult
+	err := g.inTx(ctx, guildID, userID, func(tx *sql.Tx, a *Angler) error {
+		now := g.now()
+		if now.Before(a.nextCast) {
+			return &CooldownError{Remaining: a.nextCast.Sub(now)}
+		}
+		luck := a.Luck()
+		wait := CastWait
+		if a.ReelCasts > 0 {
+			wait = FastCastWait
+			a.ReelCasts--
+		}
+		a.nextCast = now.Add(wait)
+		if a.BaitCasts > 0 {
+			a.BaitCasts--
+		}
+		if g.rand() >= Rods[a.Rod].Catch {
+			r.Angler = *a
+			return nil
+		}
+
+		species := pickSpecies(g.rand, luck)
+		count := 1
+		if a.DoubleHook && g.rand() < DoubleHookOdds {
+			count = 2
+		}
+		var best sql.NullInt64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT max(best_grams) FROM fishdex WHERE guild_id = ? AND user_id = ? AND species = ?`,
+			guildID, userID, species.ID).Scan(&best); err != nil {
+			return err
+		}
+		heaviest := 0
+		for range count {
+			// 60% to 140% of the average size, and priced to match.
+			size := 0.6 + 0.8*g.rand()
+			f := Fish{
+				Species: species,
+				Grams:   int(float64(species.Grams) * size),
+				Value:   max(1, int(float64(species.Value)*size+0.5)),
+			}
+			heaviest = max(heaviest, f.Grams)
+			r.Fish = append(r.Fish, f)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO fish (guild_id, user_id, species, grams, value) VALUES (?, ?, ?, ?, ?)`,
+				guildID, userID, species.ID, f.Grams, f.Value); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO fishdex (guild_id, user_id, species, caught, best_grams) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (guild_id, user_id, species) DO UPDATE SET
+				caught = caught + excluded.caught, best_grams = max(best_grams, excluded.best_grams)`,
+			guildID, userID, species.ID, count, heaviest); err != nil {
+			return err
+		}
+		r.NewSpecies = !best.Valid
+		r.NewRecord = best.Valid && int64(heaviest) > best.Int64
+		r.Angler = *a
+		return nil
+	})
 	if err != nil {
-		return Encounter{}, err
+		return CastResult{}, err
 	}
-	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
-
-	now := g.now()
-	var last int64
-	err = tx.QueryRowContext(ctx,
-		`SELECT last_explore FROM players WHERE guild_id = ? AND user_id = ?`, guildID, userID).Scan(&last)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Encounter{}, err
-	}
-	if ready := time.UnixMilli(last).Add(ExploreCooldown); err == nil && now.Before(ready) {
-		return Encounter{}, &CooldownError{Remaining: ready.Sub(now)}
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO players (guild_id, user_id, last_explore) VALUES (?, ?, ?)
-		ON CONFLICT (guild_id, user_id) DO UPDATE SET last_explore = excluded.last_explore`,
-		guildID, userID, now.UnixMilli()); err != nil {
-		return Encounter{}, err
-	}
-
-	e := Encounter{
-		Species:   pickSpecies(g.rand),
-		Level:     1 + int(g.rand()*maxWildLevel),
-		ExpiresAt: now.Add(EncounterLength),
-	}
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO encounters (guild_id, species, level, expires_at) VALUES (?, ?, ?, ?)`,
-		guildID, e.Species.ID, e.Level, e.ExpiresAt.UnixMilli())
-	if err != nil {
-		return Encounter{}, err
-	}
-	if e.ID, err = res.LastInsertId(); err != nil {
-		return Encounter{}, err
-	}
-	return e, tx.Commit()
+	return r, nil
 }
 
-// Outcome is what happened when a player pressed Catch.
-type Outcome int
+// Sale is the result of selling fish.
+type Sale struct {
+	Count   int
+	Coins   int
+	Balance int
+}
 
-const (
-	Caught     Outcome = iota
-	Missed             // it dodged; AttemptsLeft says how many tries remain
-	NoAttempts         // this player already used all their tries
-	Taken              // someone caught it first; see CaughtBy
-	Fled               // it ran away
+// Sell sells all the player's fish of one species, or everything if speciesID
+// is empty.
+func (g *Game) Sell(ctx context.Context, guildID, userID, speciesID string) (Sale, error) {
+	var s Sale
+	err := g.inTx(ctx, guildID, userID, func(tx *sql.Tx, a *Angler) error {
+		const which = ` FROM fish WHERE guild_id = ?1 AND user_id = ?2 AND (?3 = '' OR species = ?3)`
+		if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(value), 0)`+which,
+			guildID, userID, speciesID).Scan(&s.Count, &s.Coins); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE`+which, guildID, userID, speciesID); err != nil {
+			return err
+		}
+		a.Coins += s.Coins
+		s.Balance = a.Coins
+		return nil
+	})
+	if err != nil {
+		return Sale{}, err
+	}
+	return s, nil
+}
+
+// RodID is the ID to pass to Buy for Rods[i].
+func RodID(i int) string { return "rod-" + strconv.Itoa(i) }
+
+var (
+	ErrNoSuchItem = errors.New("no such item")
+	ErrOwned      = errors.New("already have that or better")
 )
 
-// CatchResult describes one attempt.
-type CatchResult struct {
-	Outcome      Outcome
-	Encounter    Encounter
-	AttemptsLeft int
-	CaughtBy     string // user ID, for Caught and Taken
-	NewSpecies   bool   // for Caught: the player's first of this species
+// TooPoorError says how many coins are missing.
+type TooPoorError struct{ Missing int }
+
+func (e *TooPoorError) Error() string { return fmt.Sprintf("%d coins short", e.Missing) }
+
+// Buy buys a rod (see RodID) or an Item and returns its name.
+func (g *Game) Buy(ctx context.Context, guildID, userID, id string) (name string, err error) {
+	err = g.inTx(ctx, guildID, userID, func(_ *sql.Tx, a *Angler) error {
+		pay := func(price int) error {
+			if a.Coins < price {
+				return &TooPoorError{Missing: price - a.Coins}
+			}
+			a.Coins -= price
+			return nil
+		}
+		if n, ok := strings.CutPrefix(id, "rod-"); ok {
+			i, err := strconv.Atoi(n)
+			if err != nil || i < 0 || i >= len(Rods) {
+				return ErrNoSuchItem
+			}
+			if i <= a.Rod {
+				return ErrOwned
+			}
+			name = Rods[i].Name
+			if err := pay(Rods[i].Price); err != nil {
+				return err
+			}
+			a.Rod = i
+			return nil
+		}
+		for _, item := range Items {
+			if item.ID != id {
+				continue
+			}
+			name = item.Name
+			if id == DoubleHook && a.DoubleHook {
+				return ErrOwned
+			}
+			if err := pay(item.Price); err != nil {
+				return err
+			}
+			switch id {
+			case LuckyBait:
+				a.BaitCasts += item.Casts
+			case QuickReel:
+				a.ReelCasts += item.Casts
+			case DoubleHook:
+				a.DoubleHook = true
+			}
+			return nil
+		}
+		return ErrNoSuchItem
+	})
+	return name, err
 }
 
-// ErrNoEncounter means the encounter doesn't exist in this server.
-var ErrNoEncounter = errors.New("no such encounter")
-
-// Catch makes one attempt at catching a wild creature.
-func (g *Game) Catch(ctx context.Context, guildID, userID string, encounterID int64) (CatchResult, error) {
-	tx, err := g.db.BeginTx(ctx, nil)
-	if err != nil {
-		return CatchResult{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
-
-	var speciesID string
-	var expires int64
-	var caughtBy sql.NullString
-	r := CatchResult{Encounter: Encounter{ID: encounterID}}
-	err = tx.QueryRowContext(ctx,
-		`SELECT species, level, expires_at, caught_by FROM encounters WHERE id = ? AND guild_id = ?`,
-		encounterID, guildID).Scan(&speciesID, &r.Encounter.Level, &expires, &caughtBy)
-	if errors.Is(err, sql.ErrNoRows) {
-		return CatchResult{}, ErrNoEncounter
-	}
-	if err != nil {
-		return CatchResult{}, err
-	}
-	species, ok := speciesByID[speciesID]
-	if !ok {
-		return CatchResult{}, fmt.Errorf("unknown species %q in the database", speciesID)
-	}
-	r.Encounter.Species = species
-	r.Encounter.ExpiresAt = time.UnixMilli(expires)
-
-	if caughtBy.Valid {
-		r.Outcome, r.CaughtBy = Taken, caughtBy.String
-		return r, nil
-	}
-	now := g.now()
-	if !now.Before(r.Encounter.ExpiresAt) {
-		r.Outcome = Fled
-		return r, nil
-	}
-
-	var used int
-	err = tx.QueryRowContext(ctx,
-		`SELECT used FROM attempts WHERE encounter_id = ? AND user_id = ?`, encounterID, userID).Scan(&used)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return CatchResult{}, err
-	}
-	if used >= MaxAttempts {
-		r.Outcome = NoAttempts
-		return r, nil
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO attempts (encounter_id, user_id, used) VALUES (?, ?, 1)
-		ON CONFLICT (encounter_id, user_id) DO UPDATE SET used = used + 1`, encounterID, userID); err != nil {
-		return CatchResult{}, err
-	}
-	if g.rand() >= species.Rarity.CatchChance() {
-		r.Outcome, r.AttemptsLeft = Missed, MaxAttempts-used-1
-		return r, tx.Commit()
-	}
-
-	var owned int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT count(*) FROM creatures WHERE guild_id = ? AND user_id = ? AND species = ?`,
-		guildID, userID, speciesID).Scan(&owned); err != nil {
-		return CatchResult{}, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE encounters SET caught_by = ? WHERE id = ?`, userID, encounterID); err != nil {
-		return CatchResult{}, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO creatures (guild_id, user_id, species, level, caught_at) VALUES (?, ?, ?, ?, ?)`,
-		guildID, userID, speciesID, r.Encounter.Level, now.UnixMilli()); err != nil {
-		return CatchResult{}, err
-	}
-	r.Outcome, r.CaughtBy, r.NewSpecies = Caught, userID, owned == 0
-	return r, tx.Commit()
+// Held sums up one species in a player's bucket.
+type Held struct {
+	Species Species
+	Count   int
+	Value   int
 }
 
-// Owned sums up one species in a player's collection.
-type Owned struct {
-	Species   Species
-	Count     int
-	BestLevel int
-}
-
-// Collection returns what a player has caught, in AllSpecies order.
-func (g *Game) Collection(ctx context.Context, guildID, userID string) ([]Owned, error) {
-	rows, err := g.db.QueryContext(ctx, `
-		SELECT species, count(*), max(level) FROM creatures
+// Bucket returns the unsold fish a player has, in AllSpecies order.
+func (g *Game) Bucket(ctx context.Context, guildID, userID string) ([]Held, error) {
+	found, err := g.perSpecies(ctx, `
+		SELECT species, count(*), sum(value) FROM fish
 		WHERE guild_id = ? AND user_id = ? GROUP BY species`, guildID, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	found := map[string]Owned{}
-	for rows.Next() {
-		var id string
-		var o Owned
-		if err := rows.Scan(&id, &o.Count, &o.BestLevel); err != nil {
-			return nil, err
-		}
-		found[id] = o
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var list []Owned
+	var list []Held
 	for _, s := range AllSpecies {
-		if o, ok := found[s.ID]; ok {
-			o.Species = s
-			list = append(list, o)
+		if n, ok := found[s.ID]; ok {
+			list = append(list, Held{Species: s, Count: n[0], Value: n[1]})
 		}
 	}
 	return list, nil
+}
+
+// Record is a player's history with one species, sold fish included.
+type Record struct {
+	Species   Species
+	Caught    int
+	BestGrams int
+}
+
+// Fishdex returns every species a player has ever caught, in AllSpecies order.
+func (g *Game) Fishdex(ctx context.Context, guildID, userID string) ([]Record, error) {
+	found, err := g.perSpecies(ctx, `
+		SELECT species, caught, best_grams FROM fishdex
+		WHERE guild_id = ? AND user_id = ?`, guildID, userID)
+	if err != nil {
+		return nil, err
+	}
+	var list []Record
+	for _, s := range AllSpecies {
+		if n, ok := found[s.ID]; ok {
+			list = append(list, Record{Species: s, Caught: n[0], BestGrams: n[1]})
+		}
+	}
+	return list, nil
+}
+
+func (g *Game) perSpecies(ctx context.Context, query string, args ...any) (map[string][2]int, error) {
+	rows, err := g.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := map[string][2]int{}
+	for rows.Next() {
+		var id string
+		var n [2]int
+		if err := rows.Scan(&id, &n[0], &n[1]); err != nil {
+			return nil, err
+		}
+		found[id] = n
+	}
+	return found, rows.Err()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -11,6 +12,11 @@ import (
 )
 
 var ctx = context.Background()
+
+const (
+	server = "server"
+	ann    = "ann"
+)
 
 // newGame returns a game with a controllable clock and dice. Every roll
 // returns *roll.
@@ -27,158 +33,243 @@ func newGame(t *testing.T) (g *Game, clock *time.Time, roll *float64) {
 	return g, &now, &r
 }
 
-func explore(t *testing.T, g *Game, guild, user string) Encounter {
+func cast(t *testing.T, g *Game, user string) CastResult {
 	t.Helper()
-	e, err := g.Explore(ctx, guild, user)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e
-}
-
-func catch(t *testing.T, g *Game, guild, user string, id int64) CatchResult {
-	t.Helper()
-	r, err := g.Catch(ctx, guild, user, id)
+	r, err := g.Cast(ctx, server, user)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
 }
 
-func TestSpeciesData(t *testing.T) {
+func angler(t *testing.T, g *Game, user string) Angler {
+	t.Helper()
+	a, err := g.Angler(ctx, server, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func give(t *testing.T, g *Game, user string, coins int) {
+	t.Helper()
+	if _, err := g.db.Exec(`
+		INSERT INTO anglers VALUES (?, ?, ?, 0, 0, 0, 0, 0)
+		ON CONFLICT DO UPDATE SET coins = excluded.coins`, server, user, coins); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buy(t *testing.T, g *Game, user, id string) {
+	t.Helper()
+	if _, err := g.Buy(ctx, server, user, id); err != nil {
+		t.Fatalf("buy %s: %v", id, err)
+	}
+}
+
+func TestCatalog(t *testing.T) {
 	if len(speciesByID) != len(AllSpecies) {
-		t.Fatal("two species share an ID")
+		t.Error("two species share an ID")
+	}
+	if len(AllSpecies) > 25 {
+		t.Error("Discord allows 25 choices in /sell")
 	}
 	perRarity := map[Rarity]int{}
 	for _, s := range AllSpecies {
-		if s.ID == "" || s.Name == "" || s.Emoji == "" || s.Element == "" || s.Blurb == "" {
+		if s.ID == "" || s.Name == "" || s.Emoji == "" || s.Blurb == "" || s.Value < 1 || s.Grams < 1 {
 			t.Errorf("%+v has an empty field", s)
 		}
 		perRarity[s.Rarity]++
 	}
-	total := 0.0
-	for r, info := range rarities {
-		total += info.weight
-		if perRarity[r] == 0 {
-			t.Errorf("no %s species", r)
-		}
+	if len(perRarity) != len(baseWeights) {
+		t.Error("a rarity has no species")
 	}
-	if math.Abs(total-1) > 1e-9 {
-		t.Errorf("rarity weights add up to %v, want 1", total)
-	}
-}
-
-func TestPickSpeciesFollowsTheWeights(t *testing.T) {
-	for roll, want := range map[float64]Rarity{
-		0: Common, 0.59: Common, 0.61: Uncommon, 0.86: Uncommon, 0.88: Rare, 0.96: Rare, 0.98: Legendary, 0.9999: Legendary,
-	} {
-		if got := pickSpecies(func() float64 { return roll }).Rarity; got != want {
-			t.Errorf("roll %v gave %s, want %s", roll, got, want)
+	for i := 1; i < len(Rods); i++ {
+		a, b := Rods[i-1], Rods[i]
+		if b.Price <= a.Price || b.Catch <= a.Catch || b.Luck <= a.Luck || b.Catch > 1 {
+			t.Errorf("%s isn't a proper step up from %s", b.Name, a.Name)
 		}
 	}
 }
 
-func TestExploreCooldown(t *testing.T) {
+func TestLuckMakesGoodFishLikelier(t *testing.T) {
+	before := Odds(1)
+	for _, luck := range []float64{1.25, 2, 4.5, 9} {
+		odds, sum := Odds(luck), 0.0
+		for _, o := range odds {
+			sum += o
+		}
+		if math.Abs(sum-1) > 1e-9 {
+			t.Errorf("luck %v: odds add up to %v", luck, sum)
+		}
+		if odds[Legendary] <= before[Legendary] || odds[Rare] <= before[Rare] || odds[Common] >= before[Common] {
+			t.Errorf("luck %v gives %v, no better than %v", luck, odds, before)
+		}
+		before = odds
+	}
+}
+
+func TestCastWaits(t *testing.T) {
 	g, clock, _ := newGame(t)
-	explore(t, g, "server", "ann")
-
-	*clock = clock.Add(10 * time.Second)
+	cast(t, g, ann)
+	*clock = clock.Add(5 * time.Second)
 	var cooldown *CooldownError
-	if _, err := g.Explore(ctx, "server", "ann"); !errors.As(err, &cooldown) || cooldown.Remaining != ExploreCooldown-10*time.Second {
+	if _, err := g.Cast(ctx, server, ann); !errors.As(err, &cooldown) || cooldown.Remaining != CastWait-5*time.Second {
 		t.Fatalf("err = %v, want a cooldown", err)
 	}
-	explore(t, g, "server", "bob") // cooldowns are per player
-	explore(t, g, "other", "ann")  // and per server
-
-	*clock = clock.Add(ExploreCooldown)
-	explore(t, g, "server", "ann")
+	cast(t, g, "bob") // waits are per player
+	*clock = clock.Add(CastWait)
+	cast(t, g, ann)
 }
 
-func TestCatchGoesToTheCollection(t *testing.T) {
-	g, clock, _ := newGame(t)
-	e := explore(t, g, "server", "ann")
-	r := catch(t, g, "server", "bob", e.ID) // anyone can catch it
-	if r.Outcome != Caught || r.CaughtBy != "bob" || !r.NewSpecies {
-		t.Fatalf("first catch = %+v", r)
+func TestCatchSellAndRemember(t *testing.T) {
+	g, clock, roll := newGame(t)
+	first := cast(t, g, ann)
+	if len(first.Fish) != 1 || !first.NewSpecies || first.NewRecord {
+		t.Fatalf("first cast = %+v", first)
 	}
-	if r := catch(t, g, "server", "ann", e.ID); r.Outcome != Taken || r.CaughtBy != "bob" {
-		t.Fatalf("catching a taken creature = %+v", r)
+	*clock = clock.Add(CastWait)
+	// Same species (the first in its rarity), but bigger.
+	*roll = 0.15
+	if r := cast(t, g, ann); r.NewSpecies || !r.NewRecord {
+		t.Fatalf("bigger fish = %+v", r)
+	}
+	*clock = clock.Add(CastWait)
+	*roll = 0.99
+	if r := cast(t, g, ann); len(r.Fish) != 0 {
+		t.Fatalf("a bad roll caught %+v", r.Fish)
 	}
 
-	*clock = clock.Add(ExploreCooldown)
-	if r := catch(t, g, "server", "bob", explore(t, g, "server", "ann").ID); r.Outcome != Caught || r.NewSpecies {
-		t.Fatalf("second of the same species = %+v", r)
+	bucket, err := g.Bucket(ctx, server, ann)
+	if err != nil || len(bucket) != 1 || bucket[0].Count != 2 {
+		t.Fatalf("bucket = %+v, %v", bucket, err)
 	}
+	if s, err := g.Sell(ctx, server, ann, "island-turtle"); err != nil || s.Count != 0 || s.Balance != 0 {
+		t.Fatalf("selling fish she doesn't have = %+v, %v", s, err)
+	}
+	s, err := g.Sell(ctx, server, ann, "")
+	if err != nil || s.Count != 2 || s.Coins != bucket[0].Value || s.Balance != s.Coins {
+		t.Fatalf("sale = %+v, %v", s, err)
+	}
+	if s, _ := g.Sell(ctx, server, ann, ""); s.Count != 0 || s.Balance != angler(t, g, ann).Coins {
+		t.Fatalf("sold the same fish twice: %+v", s)
+	}
+	if dex, _ := g.Fishdex(ctx, server, ann); len(dex) != 1 || dex[0].Caught != 2 {
+		t.Fatalf("fishdex after selling = %+v", dex)
+	}
+	if a, _ := g.Angler(ctx, "other server", ann); a.Coins != 0 {
+		t.Fatal("coins leaked into another server")
+	}
+}
 
-	list, err := g.Collection(ctx, "server", "bob")
-	if err != nil || len(list) != 1 || list[0].Count != 2 || list[0].Species.ID != e.Species.ID {
-		t.Fatalf("collection = %+v, %v", list, err)
+func TestBuyRods(t *testing.T) {
+	g, _, _ := newGame(t)
+	give(t, g, ann, Rods[1].Price-1)
+	var poor *TooPoorError
+	if _, err := g.Buy(ctx, server, ann, RodID(1)); !errors.As(err, &poor) || poor.Missing != 1 {
+		t.Fatalf("err = %v, want 1 coin short", err)
 	}
-	for _, who := range [][2]string{{"server", "ann"}, {"other", "bob"}} {
-		if list, _ := g.Collection(ctx, who[0], who[1]); len(list) != 0 {
-			t.Errorf("%v has %+v, want nothing", who, list)
+	give(t, g, ann, Rods[2].Price+5)
+	buy(t, g, ann, RodID(2)) // skipping a rod is fine
+	if a := angler(t, g, ann); a.Rod != 2 || a.Coins != 5 {
+		t.Fatalf("after buying = %+v", a)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if _, err := g.Buy(ctx, server, ann, RodID(i)); !errors.Is(err, ErrOwned) {
+			t.Errorf("buying rod %d again: %v", i, err)
 		}
 	}
+	for _, id := range []string{"rod-99", "rod--1", "rod-x", "yacht", ""} {
+		if _, err := g.Buy(ctx, server, ann, id); !errors.Is(err, ErrNoSuchItem) {
+			t.Errorf("buying %q: %v", id, err)
+		}
+	}
+	if a := angler(t, g, ann); a.Coins != 5 {
+		t.Errorf("failed purchases cost coins: %+v", a)
+	}
 }
 
-func TestMissesRunOut(t *testing.T) {
+func TestBetterRodsCatchMore(t *testing.T) {
 	g, _, roll := newGame(t)
-	e := explore(t, g, "server", "ann")
-	*roll = 0.999
-	for left := MaxAttempts - 1; left >= 0; left-- {
-		if r := catch(t, g, "server", "ann", e.ID); r.Outcome != Missed || r.AttemptsLeft != left {
-			t.Fatalf("got %+v, want a miss with %d left", r, left)
-		}
+	*roll = 0.55 // too high for a Twig Rod, fine for a Bamboo Rod
+	if r := cast(t, g, ann); len(r.Fish) != 0 {
+		t.Fatal("the Twig Rod caught it")
 	}
-	*roll = 0
-	if r := catch(t, g, "server", "ann", e.ID); r.Outcome != NoAttempts {
-		t.Fatalf("extra attempt = %+v", r)
-	}
-	if r := catch(t, g, "server", "bob", e.ID); r.Outcome != Caught {
-		t.Fatalf("bob has his own attempts, got %+v", r)
+	give(t, g, "bob", Rods[1].Price)
+	buy(t, g, "bob", RodID(1))
+	if r := cast(t, g, "bob"); len(r.Fish) != 1 {
+		t.Fatal("the Bamboo Rod missed it")
 	}
 }
 
-func TestCreaturesFlee(t *testing.T) {
+func TestItems(t *testing.T) {
 	g, clock, _ := newGame(t)
-	e := explore(t, g, "server", "ann")
-	*clock = clock.Add(EncounterLength)
-	if r := catch(t, g, "server", "ann", e.ID); r.Outcome != Fled {
-		t.Fatalf("late catch = %+v", r)
+	give(t, g, ann, 10_000)
+	for _, item := range Items {
+		buy(t, g, ann, item.ID)
 	}
+	buy(t, g, ann, LuckyBait) // stacks
+	if _, err := g.Buy(ctx, server, ann, DoubleHook); !errors.Is(err, ErrOwned) {
+		t.Fatalf("second Double Hook: %v", err)
+	}
+	a := angler(t, g, ann)
+	if a.BaitCasts != 20 || a.ReelCasts != 20 || !a.DoubleHook || a.Luck() != BaitLuck {
+		t.Fatalf("after shopping = %+v", a)
+	}
+	r := cast(t, g, ann)
+	if len(r.Fish) != 2 || r.Angler.BaitCasts != 19 || r.Angler.ReelCasts != 19 {
+		t.Fatalf("cast with everything = %+v", r)
+	}
+	*clock = clock.Add(FastCastWait)
+	cast(t, g, ann)
 }
 
-func TestEncountersStayInTheirServer(t *testing.T) {
+func TestDoubleClicksCantSpendTwice(t *testing.T) {
 	g, _, _ := newGame(t)
-	e := explore(t, g, "server", "ann")
-	if _, err := g.Catch(ctx, "other", "ann", e.ID); !errors.Is(err, ErrNoEncounter) {
-		t.Fatalf("err = %v, want ErrNoEncounter", err)
-	}
-}
-
-func TestOnlyOnePlayerCatchesIt(t *testing.T) {
-	g, _, _ := newGame(t)
-	e := explore(t, g, "server", "ann")
+	give(t, g, ann, 3*Items[0].Price)
 	var wg sync.WaitGroup
-	outcomes := make([]Outcome, 20)
-	for i := range outcomes {
+	for range 20 {
 		wg.Go(func() {
-			r, err := g.Catch(ctx, "server", string(rune('a'+i)), e.ID)
-			if err != nil {
+			var poor *TooPoorError
+			if _, err := g.Buy(ctx, server, ann, LuckyBait); err != nil && !errors.As(err, &poor) {
 				t.Error(err)
 			}
-			outcomes[i] = r.Outcome
 		})
 	}
 	wg.Wait()
-	caught := 0
-	for _, o := range outcomes {
-		if o == Caught {
-			caught++
-		}
+	if a := angler(t, g, ann); a.Coins != 0 || a.BaitCasts != 3*Items[0].Casts {
+		t.Fatalf("after 20 clicks with coins for 3 = %+v", a)
 	}
-	if caught != 1 {
-		t.Fatalf("%d players caught the same creature", caught)
+}
+
+// Logs what each rod earns, and fails if an upgrade or bait isn't worth it.
+func TestEconomy(t *testing.T) {
+	dice := rand.New(rand.NewPCG(1, 2))
+	perCast := func(rod Rod, luck float64) float64 {
+		const casts = 200_000
+		total := 0
+		for range casts {
+			if dice.Float64() < rod.Catch {
+				total += pickSpecies(dice.Float64, luck).Value
+			}
+		}
+		return float64(total) / casts
+	}
+	last := 0.0
+	for i, rod := range Rods {
+		plain, baited := perCast(rod, rod.Luck), perCast(rod, rod.Luck*BaitLuck)
+		toNext := 0
+		if i+1 < len(Rods) {
+			toNext = int(float64(Rods[i+1].Price) / plain)
+		}
+		t.Logf("%-14s %5.1f coins a cast, %5.1f with bait; %d casts to afford the next rod", rod.Name, plain, baited, toNext)
+		if plain <= last {
+			t.Errorf("%s earns no more than the rod before it", rod.Name)
+		}
+		if gain := (baited - plain) * float64(Items[0].Casts); gain < float64(Items[0].Price) {
+			t.Errorf("with the %s, bait returns only %.0f for %d coins", rod.Name, gain, Items[0].Price)
+		}
+		last = plain
 	}
 }
 
@@ -194,7 +285,7 @@ func TestSecondCopyIsRefused(t *testing.T) {
 		}
 		t.Fatalf("second copy: err = %v, want ErrInUse", err)
 	}
-	explore(t, first, "server", "ann") // the first copy is unaffected
+	cast(t, first, ann) // the first copy is unaffected
 	first.Close()
 	again, err := Open(path)
 	if err != nil {
@@ -209,8 +300,8 @@ func TestProgressSurvivesARestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.rand = func() float64 { return 0 }
-	catch(t, g, "server", "ann", explore(t, g, "server", "ann").ID)
+	give(t, g, ann, 1000)
+	buy(t, g, ann, RodID(1))
 	g.Close()
 
 	g, err = Open(path)
@@ -218,7 +309,7 @@ func TestProgressSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	if list, err := g.Collection(ctx, "server", "ann"); err != nil || len(list) != 1 {
-		t.Fatalf("after restart: %+v, %v", list, err)
+	if a := angler(t, g, ann); a.Rod != 1 || a.Coins != 1000-Rods[1].Price {
+		t.Fatalf("after restart: %+v", a)
 	}
 }

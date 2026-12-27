@@ -12,7 +12,8 @@ import (
 	"math/rand/v2"
 	"time"
 
-	_ "modernc.org/sqlite" // the "sqlite" database driver
+	"modernc.org/sqlite" // also registers the "sqlite" database driver
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -32,15 +33,29 @@ type Game struct {
 	rand func() float64 // in [0, 1)
 }
 
-// Open opens (or creates) the save file at path.
+// ErrInUse means another copy of the bot has the save file open.
+var ErrInUse = errors.New("the save file is in use: another copy of the bot is already running")
+
+// Open opens (or creates) the save file at path and locks it until Close.
+// Two copies of the bot would both answer every command, so the second one
+// gets ErrInUse. The lock goes away by itself if the program crashes.
 func Open(path string) (*Game, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_pragma=locking_mode(EXCLUSIVE)")
 	if err != nil {
 		return nil, err
 	}
 	// One connection means one transaction at a time, so two players pressing
 	// Catch together can't both get the creature.
 	db.SetMaxOpenConns(1)
+	// In exclusive mode the lock taken here is kept after the commit.
+	if _, err := db.Exec("BEGIN EXCLUSIVE; COMMIT"); err != nil {
+		db.Close()
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY {
+			return nil, ErrInUse
+		}
+		return nil, fmt.Errorf("open save file: %w", err)
+	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set up database: %w", err)

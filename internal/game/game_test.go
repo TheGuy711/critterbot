@@ -182,6 +182,27 @@ func TestOnlyOnePlayerCatchesIt(t *testing.T) {
 	}
 }
 
+func TestSecondCopyIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "save.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := Open(path); !errors.Is(err, ErrInUse) {
+		if err == nil {
+			second.Close()
+		}
+		t.Fatalf("second copy: err = %v, want ErrInUse", err)
+	}
+	explore(t, first, "server", "ann") // the first copy is unaffected
+	first.Close()
+	again, err := Open(path)
+	if err != nil {
+		t.Fatalf("after the first copy closed: %v", err)
+	}
+	again.Close()
+}
+
 func TestProgressSurvivesARestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "save.db")
 	g, err := Open(path)

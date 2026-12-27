@@ -28,10 +28,19 @@ spoils them.
 
 ## Run it
 
-1. Create an application at <https://discord.com/developers/applications> and
+You need [Go](https://go.dev/dl/) and a Discord account.
+
+1. Get the code:
+
+   ```sh
+   git clone https://github.com/TheGuy711/critterbot
+   cd critterbot
+   ```
+
+2. Create an application at <https://discord.com/developers/applications> and
    copy its token from the **Bot** page.
-2. `cp .env.example .env` and put the token in `.env`.
-3. `go run .` and open the invite link it prints.
+3. `cp .env.example .env` and put the token in `.env`.
+4. `go run .` and open the invite link it prints.
 
 Progress is saved in `critterbot.db` (SQLite). The bot can't read messages; it
 only sees its own commands and buttons.
